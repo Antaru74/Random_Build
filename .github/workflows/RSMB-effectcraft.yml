@@ -1,0 +1,841 @@
+name: build-effectcraft-plugin
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.95.0"
+  WASM_TARGET: wasm32-unknown-unknown
+  WASM_NAME: optical_motion_blur.wasm
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build-wasm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Tulis Cargo.toml dan rust-toolchain.toml
+        run: |
+          mkdir -p src
+          cat > Cargo.toml <<'CARGO_TOML'
+          [package]
+          name = "optical-motion-blur"
+          description = "EffectCraft effect plug-in (WebAssembly ABI 2): optical-flow motion blur"
+          version = "1.0.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          publish = false
+
+          # Berdiri sendiri, di luar repo EffectCraft.
+          [workspace]
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [profile.release]
+          opt-level = 3
+          lto = true
+          codegen-units = 1
+          panic = "abort"
+          CARGO_TOML
+
+          cat > rust-toolchain.toml <<'TOOLCHAIN_TOML'
+          [toolchain]
+          channel = "1.95.0"
+          targets = ["wasm32-unknown-unknown"]
+          profile = "minimal"
+          TOOLCHAIN_TOML
+
+      - name: Tulis src/flow.rs
+        run: |
+          cat > src/flow.rs <<'FLOW_RS'
+          //! Optical flow: piramida luma, block matching coarse-to-fine, sub-pixel, bilateral + spread.
+
+          /// Bidang luma (dari RGBA premultiplied). Pusat piksel di koordinat integer.
+          #[derive(Clone)]
+          pub struct Plane {
+              pub w: i32,
+              pub h: i32,
+              pub p: Vec<f32>,
+          }
+
+          impl Plane {
+              pub fn new(w: i32, h: i32) -> Plane {
+                  Plane { w, h, p: vec![0.0; (w.max(0) * h.max(0)) as usize] }
+              }
+
+              #[inline]
+              pub fn at(&self, x: i32, y: i32) -> f32 {
+                  let x = x.clamp(0, self.w - 1);
+                  let y = y.clamp(0, self.h - 1);
+                  self.p[(y * self.w + x) as usize]
+              }
+          }
+
+          /// Medan vektor [dx, dy] dalam piksel level ini.
+          #[derive(Clone)]
+          pub struct Field {
+              pub w: i32,
+              pub h: i32,
+              pub v: Vec<[f32; 2]>,
+          }
+
+          impl Field {
+              pub fn new(w: i32, h: i32) -> Field {
+                  Field { w, h, v: vec![[0.0, 0.0]; (w.max(0) * h.max(0)) as usize] }
+              }
+
+              #[inline]
+              pub fn at(&self, x: i32, y: i32) -> [f32; 2] {
+                  let x = x.clamp(0, self.w - 1);
+                  let y = y.clamp(0, self.h - 1);
+                  self.v[(y * self.w + x) as usize]
+              }
+
+              /// Bilinear; pusat piksel di koordinat integer.
+              pub fn sample(&self, x: f32, y: f32) -> [f32; 2] {
+                  let fx = (x - 0.5).clamp(0.0, (self.w - 1) as f32);
+                  let fy = (y - 0.5).clamp(0.0, (self.h - 1) as f32);
+                  let x0 = fx as i32;
+                  let y0 = fy as i32;
+                  let x1 = (x0 + 1).min(self.w - 1);
+                  let y1 = (y0 + 1).min(self.h - 1);
+                  let ax = fx - x0 as f32;
+                  let ay = fy - y0 as f32;
+                  let (a, b) = (self.at(x0, y0), self.at(x1, y0));
+                  let (c, d) = (self.at(x0, y1), self.at(x1, y1));
+                  let mut o = [0.0f32; 2];
+                  for k in 0..2 {
+                      let t = a[k] + (b[k] - a[k]) * ax;
+                      let u = c[k] + (d[k] - c[k]) * ax;
+                      o[k] = t + (u - t) * ay;
+                  }
+                  o
+              }
+
+              pub fn negate(&self) -> Field {
+                  let mut f = self.clone();
+                  for v in f.v.iter_mut() {
+                      v[0] = -v[0];
+                      v[1] = -v[1];
+                  }
+                  f
+              }
+          }
+
+          /// Luma premultiplied + box downsample ds x ds.
+          pub fn luma_down(px: &[[f32; 4]], w: i32, h: i32, ds: i32) -> Plane {
+              let bw = (w + ds - 1) / ds;
+              let bh = (h + ds - 1) / ds;
+              let mut out = Plane::new(bw, bh);
+              for by in 0..bh {
+                  for bx in 0..bw {
+                      let mut sum = 0.0f32;
+                      let mut n = 0u32;
+                      for y in (by * ds)..(((by + 1) * ds).min(h)) {
+                          let row = (y * w) as usize;
+                          for x in (bx * ds)..(((bx + 1) * ds).min(w)) {
+                              let c = px[row + x as usize];
+                              sum += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                              n += 1;
+                          }
+                      }
+                      out.p[(by * bw + bx) as usize] = sum / n.max(1) as f32;
+                  }
+              }
+              out
+          }
+
+          pub fn halve(s: &Plane) -> Plane {
+              let w = ((s.w + 1) / 2).max(1);
+              let h = ((s.h + 1) / 2).max(1);
+              let mut d = Plane::new(w, h);
+              for y in 0..h {
+                  for x in 0..w {
+                      let (x0, y0) = (2 * x, 2 * y);
+                      d.p[(y * w + x) as usize] =
+                          0.25 * (s.at(x0, y0) + s.at(x0 + 1, y0) + s.at(x0, y0 + 1) + s.at(x0 + 1, y0 + 1));
+                  }
+              }
+              d
+          }
+
+          pub fn pyramid(base: &Plane, levels: usize) -> Vec<Plane> {
+              let mut v = vec![base.clone()];
+              for _ in 1..levels.max(1) {
+                  let next = halve(v.last().unwrap());
+                  v.push(next);
+              }
+              v
+          }
+
+          /// Jangan mempersempit level terkecil di bawah 24 piksel.
+          pub fn levels_for(w: i32, h: i32, want: usize) -> usize {
+              let mut l = want.max(1);
+              while l > 1 && (w.min(h) >> (l - 1)) < 24 {
+                  l -= 1;
+              }
+              l
+          }
+
+          pub fn upsample(s: &Field, w: i32, h: i32) -> Field {
+              let mut d = Field::new(w, h);
+              let sx = w as f32 / s.w.max(1) as f32;
+              let sy = h as f32 / s.h.max(1) as f32;
+              for y in 0..h {
+                  for x in 0..w {
+                      let v = s.sample((x as f32 + 0.5) / sx, (y as f32 + 0.5) / sy);
+                      d.v[(y * w + x) as usize] = [v[0] * sx, v[1] * sy];
+                  }
+              }
+              d
+          }
+
+          /// 9 tap dari blok 5x5: hampir seakurat 25 tap, jauh lebih murah.
+          const TAPS: [(i32, i32); 9] =
+              [(-2, -2), (0, -2), (2, -2), (-2, 0), (0, 0), (2, 0), (-2, 2), (0, 2), (2, 2)];
+
+          #[inline]
+          fn sad(cur: &Plane, oth: &Plane, cx: i32, cy: i32, ox: i32, oy: i32, cut: f32) -> f32 {
+              let mut s = 0.0f32;
+              for &(dx, dy) in TAPS.iter() {
+                  s += (cur.at(cx + dx, cy + dy) - oth.at(ox + dx, oy + dy)).abs();
+                  if s >= cut {
+                      return s;
+                  }
+              }
+              s
+          }
+
+          /// Cari d sehingga cur(p) ~ oth(p + d): d menunjuk ke posisi piksel di frame lain.
+          pub fn match_level(cur: &Plane, oth: &Plane, f: &mut Field, radius: i32, lambda: f32, predict: bool) {
+              let pred = if predict { f.v.clone() } else { Vec::new() };
+              for y in 0..f.h {
+                  for x in 0..f.w {
+                      let (px, py) = if predict {
+                          let q = pred[(y * f.w + x) as usize];
+                          (q[0], q[1])
+                      } else {
+                          (0.0, 0.0)
+                      };
+                      let bx = px.round() as i32;
+                      let by = py.round() as i32;
+                      let mut best = f32::MAX;
+                      let (mut bxx, mut byy) = (x + bx, y + by);
+
+                      for dy in -radius..=radius {
+                          for dx in -radius..=radius {
+                              let cx = x + bx + dx;
+                              let cy = y + by + dy;
+                              let reg = lambda
+                                  * (((cx - x) as f32 - px).abs() + ((cy - y) as f32 - py).abs());
+                              let cost = sad(cur, oth, x, y, cx, cy, best - reg) + reg;
+                              if cost < best {
+                                  best = cost;
+                                  bxx = cx;
+                                  byy = cy;
+                              }
+                          }
+                      }
+
+                      let mut vx = (bxx - x) as f32;
+                      let mut vy = (byy - y) as f32;
+                      let c0 = sad(cur, oth, x, y, bxx, byy, f32::MAX);
+                      let cl = sad(cur, oth, x, y, bxx - 1, byy, f32::MAX);
+                      let cr = sad(cur, oth, x, y, bxx + 1, byy, f32::MAX);
+                      let cd = sad(cur, oth, x, y, bxx, byy - 1, f32::MAX);
+                      let cu = sad(cur, oth, x, y, bxx, byy + 1, f32::MAX);
+                      let ddx = cl + cr - 2.0 * c0;
+                      let ddy = cd + cu - 2.0 * c0;
+                      if ddx > 1e-6 {
+                          vx += (0.5 * (cl - cr) / ddx).clamp(-0.5, 0.5);
+                      }
+                      if ddy > 1e-6 {
+                          vy += (0.5 * (cd - cu) / ddy).clamp(-0.5, 0.5);
+                      }
+                      f.v[(y * f.w + x) as usize] = [vx, vy];
+                  }
+              }
+          }
+
+          /// Coarse-to-fine: pencarian penuh di level terkecil, refine +/-1 di level lebih halus.
+          pub fn estimate(cur: &[Plane], oth: &[Plane], radius: i32, lambda: f32) -> Field {
+              let top = cur.len() - 1;
+              let mut f = Field::new(cur[top].w, cur[top].h);
+              match_level(&cur[top], &oth[top], &mut f, radius, lambda, false);
+              for l in (0..top).rev() {
+                  let mut up = upsample(&f, cur[l].w, cur[l].h);
+                  match_level(&cur[l], &oth[l], &mut up, 1, lambda * 0.6, true);
+                  f = up;
+              }
+              f
+          }
+
+          /// Rata-rata bilateral (jaga tepi objek) + spread: gerak cepat boleh bocor ke tetangga.
+          pub fn refine(src: &Field, guide: &Plane, spread: f32) -> Field {
+              let mut d = Field::new(src.w, src.h);
+              for y in 0..src.h {
+                  for x in 0..src.w {
+                      let gc = guide.at(x, y);
+                      let (mut sx, mut sy, mut sw) = (0.0f32, 0.0f32, 0.0f32);
+                      let (mut mx, mut my, mut mm) = (0.0f32, 0.0f32, 0.0f32);
+                      for j in -2..=2 {
+                          for i in -2..=2 {
+                              let q = src.at(x + i, y + j);
+                              let dl = guide.at(x + i, y + j) - gc;
+                              let w = (1.0 / (1.0 + dl * dl * 150.0)) * if i == 0 && j == 0 { 2.0 } else { 1.0 };
+                              sx += q[0] * w;
+                              sy += q[1] * w;
+                              sw += w;
+                              let m = q[0] * q[0] + q[1] * q[1];
+                              if m > mm {
+                                  mm = m;
+                                  mx = q[0];
+                                  my = q[1];
+                              }
+                          }
+                      }
+                      let ax = sx / sw.max(1e-6);
+                      let ay = sy / sw.max(1e-6);
+                      let k = if mm.sqrt() > (ax * ax + ay * ay).sqrt() * 1.1 { spread } else { 0.0 };
+                      d.v[(y * src.w + x) as usize] = [ax + (mx - ax) * k, ay + (my - ay) * k];
+                  }
+              }
+              d
+          }
+          FLOW_RS
+
+      - name: Tulis src/blur.rs
+        run: |
+          cat > src/blur.rs <<'BLUR_RS'
+          //! Shutter blur di sepanjang vektor, dengan penjaga occlusion.
+
+          use crate::flow::Field;
+
+          pub struct Settings {
+              pub amount: f32,
+              pub phase: f32,
+              pub max_blur: f32,
+              pub edge: f32,
+              pub samples: usize,
+              pub mix: f32,
+              pub ds: f32,
+              pub check_fb: bool,
+          }
+
+          #[inline]
+          fn hash01(x: i32, y: i32) -> f32 {
+              let mut n = (x as u32)
+                  .wrapping_mul(374_761_393)
+                  .wrapping_add((y as u32).wrapping_mul(668_265_263));
+              n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+              ((n ^ (n >> 16)) & 0xFF_FFFF) as f32 / 16_777_216.0
+          }
+
+          #[inline]
+          fn sample_rgba(src: &[[f32; 4]], w: i32, h: i32, x: f32, y: f32) -> [f32; 4] {
+              let fx = x.clamp(0.0, (w - 1) as f32);
+              let fy = y.clamp(0.0, (h - 1) as f32);
+              let x0 = fx as i32;
+              let y0 = fy as i32;
+              let x1 = (x0 + 1).min(w - 1);
+              let y1 = (y0 + 1).min(h - 1);
+              let ax = fx - x0 as f32;
+              let ay = fy - y0 as f32;
+              let a = src[(y0 * w + x0) as usize];
+              let b = src[(y0 * w + x1) as usize];
+              let c = src[(y1 * w + x0) as usize];
+              let d = src[(y1 * w + x1) as usize];
+              let mut o = [0.0f32; 4];
+              for k in 0..4 {
+                  let t = a[k] + (b[k] - a[k]) * ax;
+                  let u = c[k] + (d[k] - c[k]) * ax;
+                  o[k] = t + (u - t) * ay;
+              }
+              o
+          }
+
+          pub fn render(px: &mut [[f32; 4]], w: i32, h: i32, back: &Field, fwd: &Field, s: &Settings) {
+              let src = px.to_vec();
+              let inv = 1.0 / s.ds;
+              let shutter = s.amount * 0.5;
+              let n = s.samples.max(1);
+
+              for y in 0..h {
+                  for x in 0..w {
+                      let idx = (y * w + x) as usize;
+                      let c0 = src[idx];
+                      if c0[3] <= 0.0 {
+                          px[idx] = c0;
+                          continue;
+                      }
+                      let bx = (x as f32 + 0.5) * inv - 0.5;
+                      let by = (y as f32 + 0.5) * inv - 0.5;
+                      let b0 = back.sample(bx, by);
+                      let f0 = fwd.sample(bx, by);
+                      let mut b = [b0[0] * s.ds, b0[1] * s.ds];
+                      let mut f = [f0[0] * s.ds, f0[1] * s.ds];
+
+                      if s.check_fb {
+                          let fw = fwd.sample(bx + b[0] * inv, by + b[1] * inv);
+                          let ex = fw[0] * s.ds + b[0];
+                          let ey = fw[1] * s.ds + b[1];
+                          let bl2 = b[0] * b[0] + b[1] * b[1];
+                          let conf = 1.0 / (1.0 + (ex * ex + ey * ey) / (1.0 + 0.25 * bl2));
+                          b = [b[0] * conf, b[1] * conf];
+                          f = [f[0] * conf, f[1] * conf];
+                      }
+
+                      let bl = (b[0] * b[0] + b[1] * b[1])
+                          .sqrt()
+                          .max((f[0] * f[0] + f[1] * f[1]).sqrt());
+                      let mut span = bl * shutter * 0.5;
+                      if span < 0.35 || s.mix <= 0.0 {
+                          px[idx] = c0;
+                          continue;
+                      }
+                      if span > s.max_blur {
+                          let k = s.max_blur / span;
+                          b = [b[0] * k, b[1] * k];
+                          f = [f[0] * k, f[1] * k];
+                          span = s.max_blur;
+                      }
+
+                      let jitter = hash01(x, y);
+                      let sc = 0.35 * span + 1.0;
+                      let k = 3.0 * s.edge / (sc * sc);
+                      let mut acc = [0.0f32; 4];
+                      let mut ws = 0.0f32;
+
+                      for i in 0..n {
+                          let t = (i as f32 + jitter) / n as f32 - 0.5 + 0.5 * s.phase;
+                          let dt = t * shutter;
+                          let (vx, vy, cv, field) = if dt < 0.0 {
+                              (b[0] * -dt, b[1] * -dt, b, back)
+                          } else {
+                              (f[0] * dt, f[1] * dt, f, fwd)
+                          };
+                          let sx = x as f32 + vx;
+                          let sy = y as f32 + vy;
+                          let sv = field.sample((sx + 0.5) * inv - 0.5, (sy + 0.5) * inv - 0.5);
+                          let dvx = sv[0] * s.ds - cv[0];
+                          let dvy = sv[1] * s.ds - cv[1];
+                          let mut wg = 1.0 / (1.0 + k * (dvx * dvx + dvy * dvy));
+                          wg *= 1.0 - 0.3 * (t.abs() * 2.0).min(1.0);
+                          let c = sample_rgba(&src, w, h, sx, sy);
+                          for ch in 0..4 {
+                              acc[ch] += c[ch] * wg;
+                          }
+                          ws += wg;
+                      }
+
+                      let iw = 1.0 / ws.max(1e-6);
+                      for ch in 0..4 {
+                          px[idx][ch] = c0[ch] + (acc[ch] * iw - c0[ch]) * s.mix;
+                      }
+                  }
+              }
+          }
+
+          /// View debug: 1 = vektor gerak, 2 = keyakinan (confidence).
+          pub fn debug(
+              px: &mut [[f32; 4]],
+              w: i32,
+              h: i32,
+              back: &Field,
+              fwd: &Field,
+              ds: f32,
+              mode: i32,
+              r: f32,
+          ) {
+              let inv = 1.0 / ds;
+              let r = r.max(1.0);
+              for y in 0..h {
+                  for x in 0..w {
+                      let idx = (y * w + x) as usize;
+                      let a = px[idx][3];
+                      let bx = (x as f32 + 0.5) * inv - 0.5;
+                      let by = (y as f32 + 0.5) * inv - 0.5;
+                      let b = back.sample(bx, by);
+                      let v = if mode == 1 {
+                          [
+                              0.5 + b[0] * ds / (2.0 * r),
+                              0.5 + b[1] * ds / (2.0 * r),
+                              (b[0] * b[0] + b[1] * b[1]).sqrt() * ds / r,
+                          ]
+                      } else {
+                          let fw = fwd.sample(bx + b[0], by + b[1]);
+                          let ex = (fw[0] + b[0]) * ds;
+                          let ey = (fw[1] + b[1]) * ds;
+                          let bl2 = (b[0] * b[0] + b[1] * b[1]) * ds * ds;
+                          let c = 1.0 / (1.0 + (ex * ex + ey * ey) / (1.0 + 0.25 * bl2));
+                          [c, c, c]
+                      };
+                      px[idx] = [
+                          v[0].clamp(0.0, 1.0) * a,
+                          v[1].clamp(0.0, 1.0) * a,
+                          v[2].clamp(0.0, 1.0) * a,
+                          a,
+                      ];
+                  }
+              }
+          }
+          BLUR_RS
+
+      - name: Tulis src/lib.rs
+        run: |
+          cat > src/lib.rs <<'LIB_RS'
+          //! Optical Flow Motion Blur - plug-in efek EffectCraft, WebAssembly ABI 2.
+          //! ABI 2 memberi frame sebelum & sesudah, jadi motion blur bisa dua arah.
+          //!
+          //! Build: cargo build --release --target wasm32-unknown-unknown
+
+          mod blur;
+          mod flow;
+
+          use std::cell::RefCell;
+
+          /// Manifest API 1 (semua tipe parameter v1); ABI modul tetap 2 - kombinasi ini didukung.
+          /// Ganti `id` dengan domainmu sendiri, dan JANGAN diubah setelah rilis.
+          const MANIFEST: &str = r#"{
+            "api": 1,
+            "id": "io.github.yourname.optical-motion-blur",
+            "name": "Optical Flow Motion Blur",
+            "category": "Blur & Sharpen",
+            "version": "1.0.0",
+            "author": "Your Name",
+            "description": "Shutter motion blur from bidirectional optical flow between the neighbouring frames.",
+            "params": [
+              {"id": "amount", "name": "Blur Amount", "type": "slider", "default": 100, "min": 0, "max": 400, "sliderMax": 200, "decimals": 0},
+              {"id": "phase", "name": "Shutter Phase", "type": "slider", "default": 0, "min": -100, "max": 100, "decimals": 0},
+              {"id": "sensitivity", "name": "Motion Sensitivity", "type": "slider", "default": 60, "min": 0, "max": 100, "decimals": 0},
+              {"id": "max_blur", "name": "Max Displacement", "type": "slider", "default": 64, "min": 1, "max": 512, "sliderMax": 128, "decimals": 0},
+              {"id": "samples", "name": "Shutter Samples", "type": "slider", "default": 20, "min": 4, "max": 64, "sliderMax": 32, "decimals": 0},
+              {"id": "edge", "name": "Edge Protect", "type": "slider", "default": 60, "min": 0, "max": 100, "decimals": 0},
+              {"id": "spread", "name": "Foreground Spread", "type": "slider", "default": 40, "min": 0, "max": 100, "decimals": 0},
+              {"id": "quality", "name": "Vector Quality", "type": "popup", "options": ["Draft (1/8)", "Preview (1/4)", "High (1/2)"], "default": 1},
+              {"id": "search", "name": "Search Range", "type": "slider", "default": 6, "min": 2, "max": 16, "decimals": 0},
+              {"id": "use_next", "name": "Use Next Frame", "type": "checkbox", "default": true},
+              {"id": "mix", "name": "Mix", "type": "slider", "default": 100, "min": 0, "max": 100, "decimals": 0},
+              {"id": "view", "name": "View", "type": "popup", "options": ["Result", "Motion Vectors", "Confidence"], "default": 0}
+            ]
+          }"#;
+
+          thread_local! {
+              static BUF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+          }
+
+          #[unsafe(no_mangle)]
+          pub extern "C" fn ec_api_version() -> i32 {
+              2
+          }
+
+          #[unsafe(no_mangle)]
+          pub extern "C" fn ec_manifest_ptr() -> i32 {
+              MANIFEST.as_ptr() as i32
+          }
+
+          #[unsafe(no_mangle)]
+          pub extern "C" fn ec_manifest_len() -> i32 {
+              MANIFEST.len() as i32
+          }
+
+          /// Satu buffer 8-byte-aligned yang dipakai ulang (parameter + piksel + prev + next).
+          #[unsafe(no_mangle)]
+          pub extern "C" fn ec_alloc(bytes: i32) -> i32 {
+              BUF.with(|b| {
+                  let mut b = b.borrow_mut();
+                  let words = (bytes.max(0) as usize).div_ceil(8);
+                  if b.len() < words {
+                      b.resize(words, 0);
+                  }
+                  b.as_mut_ptr() as i32
+              })
+          }
+
+          #[derive(Clone, Copy)]
+          struct Options {
+              amount: f32,
+              phase: f32,
+              sensitivity: f32,
+              max_blur: f32,
+              samples: usize,
+              edge: f32,
+              spread: f32,
+              quality: i32,
+              search: i32,
+              use_next: bool,
+              mix: f32,
+              view: i32,
+          }
+
+          impl Default for Options {
+              fn default() -> Options {
+                  Options {
+                      amount: 1.0,
+                      phase: 0.0,
+                      sensitivity: 0.6,
+                      max_blur: 64.0,
+                      samples: 20,
+                      edge: 0.6,
+                      spread: 0.4,
+                      quality: 1,
+                      search: 6,
+                      use_next: true,
+                      mix: 1.0,
+                      view: 0,
+                  }
+              }
+          }
+
+          /// Inti yang aman (dipakai juga oleh unit test).
+          fn apply(
+              px: &mut [[f32; 4]],
+              prv: Option<&[[f32; 4]]>,
+              nxt: Option<&[[f32; 4]]>,
+              w: i32,
+              h: i32,
+              o: &Options,
+          ) {
+              if w <= 0 || h <= 0 || o.amount <= 0.0 || o.mix <= 0.0 {
+                  return;
+              }
+              let prv = prv.filter(|p| p.len() == px.len());
+              let nxt = nxt.filter(|p| p.len() == px.len());
+              let has_prev = prv.is_some();
+              let has_next = nxt.is_some() && o.use_next;
+              if !has_prev && !has_next {
+                  return;
+              }
+
+              let ds = match o.quality {
+                  0 => 8,
+                  1 => 4,
+                  _ => 2,
+              };
+              let cur0 = flow::luma_down(px, w, h, ds);
+              let levels = flow::levels_for(cur0.w, cur0.h, 3);
+              let cp = flow::pyramid(&cur0, levels);
+              let lambda = 0.01 + 0.18 * (1.0 - o.sensitivity);
+              let radius = o.search.clamp(2, 16);
+
+              let back = match prv {
+                  Some(p) => {
+                      let pp = flow::pyramid(&flow::luma_down(p, w, h, ds), levels);
+                      let f = flow::estimate(&cp, &pp, radius, lambda);
+                      flow::refine(&f, &cur0, o.spread)
+                  }
+                  None => {
+                      let np = flow::pyramid(&flow::luma_down(nxt.unwrap(), w, h, ds), levels);
+                      let f = flow::estimate(&cp, &np, radius, lambda);
+                      flow::refine(&f, &cur0, o.spread).negate()
+                  }
+              };
+              let fwd = if has_next {
+                  let np = flow::pyramid(&flow::luma_down(nxt.unwrap(), w, h, ds), levels);
+                  let f = flow::estimate(&cp, &np, radius, lambda);
+                  flow::refine(&f, &cur0, o.spread)
+              } else {
+                  back.negate()
+              };
+
+              if o.view != 0 {
+                  blur::debug(px, w, h, &back, &fwd, ds as f32, o.view, o.max_blur);
+                  return;
+              }
+              let s = blur::Settings {
+                  amount: o.amount,
+                  phase: o.phase,
+                  max_blur: o.max_blur.max(1.0),
+                  edge: o.edge,
+                  samples: o.samples,
+                  mix: o.mix,
+                  ds: ds as f32,
+                  check_fb: has_prev && has_next,
+              };
+              blur::render(px, w, h, &back, &fwd, &s);
+          }
+
+          /// # Safety
+          /// Host meneruskan pointer ke dalam buffer yang dikembalikan `ec_alloc`.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn ec_render2(
+              pixels: i32,
+              width: i32,
+              height: i32,
+              params: i32,
+              nparams: i32,
+              _time: f64,
+              scale: f64,
+              prev: i32,
+              _prev_time: f64,
+              next: i32,
+              _next_time: f64,
+              flags: i32,
+          ) -> i32 {
+              if nparams < 12 || width <= 0 || height <= 0 {
+                  return 1;
+              }
+              let n = (width as usize) * (height as usize);
+              let p = unsafe { std::slice::from_raw_parts(params as *const f64, nparams as usize) };
+              let px = unsafe { std::slice::from_raw_parts_mut(pixels as *mut [f32; 4], n) };
+              let prv = unsafe { std::slice::from_raw_parts(prev as *const [f32; 4], n) };
+              let nxt = unsafe { std::slice::from_raw_parts(next as *const [f32; 4], n) };
+
+              let o = Options {
+                  amount: (p[0] / 100.0).clamp(0.0, 4.0) as f32,
+                  phase: (p[1] / 100.0).clamp(-1.0, 1.0) as f32,
+                  sensitivity: (p[2] / 100.0).clamp(0.0, 1.0) as f32,
+                  max_blur: (p[3] as f32) * (scale as f32).max(0.01),
+                  samples: (p[4].round() as usize).clamp(4, 64),
+                  edge: (p[5] / 100.0).clamp(0.0, 1.0) as f32,
+                  spread: (p[6] / 100.0).clamp(0.0, 1.0) as f32,
+                  quality: p[7].round() as i32,
+                  search: p[8].round() as i32,
+                  use_next: p[9] != 0.0,
+                  mix: (p[10] / 100.0).clamp(0.0, 1.0) as f32,
+                  view: p[11].round() as i32,
+              };
+
+              let prv = if flags & 1 != 0 { Some(prv) } else { None };
+              let nxt = if flags & 2 != 0 { Some(nxt) } else { None };
+              apply(px, prv, nxt, width, height, &o);
+              0
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              fn scene(w: i32, h: i32, shift: f32) -> Vec<[f32; 4]> {
+                  let mut v = vec![[0.05, 0.05, 0.05, 1.0]; (w * h) as usize];
+                  for y in 0..h {
+                      for x in 0..w {
+                          let fx = x as f32 - shift;
+                          if fx >= 40.0 && fx < 80.0 {
+                              let t = (((fx as i32 * 7 + y * 13) % 5) as f32) / 5.0 * 0.6 + 0.4;
+                              v[(y * w + x) as usize] = [t, t, t, 1.0];
+                          }
+                      }
+                  }
+                  v
+              }
+
+              #[test]
+              fn a_static_scene_is_left_untouched() {
+                  let (w, h) = (128, 64);
+                  let cur = scene(w, h, 0.0);
+                  let mut out = cur.clone();
+                  apply(&mut out, Some(&cur), Some(&cur), w, h, &Options::default());
+                  assert_eq!(out, cur);
+              }
+
+              #[test]
+              fn a_moving_edge_is_smeared_and_the_background_is_not() {
+                  let (w, h) = (128, 64);
+                  let (prv, cur, nxt) = (scene(w, h, -6.0), scene(w, h, 0.0), scene(w, h, 6.0));
+                  let mut out = cur.clone();
+                  apply(&mut out, Some(&prv), Some(&nxt), w, h, &Options::default());
+                  let row = (32 * w) as usize;
+                  assert!(out[row + 41][0] < cur[row + 41][0], "tepi objek harus melunak");
+                  assert_eq!(out[row + 10], cur[row + 10], "area statis harus tetap");
+              }
+          }
+          LIB_RS
+
+      - name: Pasang Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$WASM_TARGET"
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Unit test
+        run: |
+          cargo test
+
+      - name: Build wasm
+        run: |
+          cargo generate-lockfile
+          cargo build --release --locked --target "$WASM_TARGET"
+
+      - name: Kumpulkan artifact
+        run: |
+          mkdir -p dist
+          WASM="target/$WASM_TARGET/release/$WASM_NAME"
+          test -f "$WASM"
+          cp "$WASM" dist/
+          SHA=$(sha256sum "$WASM" | cut -d" " -f1)
+          SIZE=$(wc -c < "$WASM" | tr -d " ")
+          printf '{\n  "file": "%s",\n  "sha256": "%s",\n  "size": %s\n}\n' "$WASM_NAME" "$SHA" "$SIZE" > dist/build-info.json
+          cat dist/build-info.json
+
+      - name: Cek modul tanpa import
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y wabt || true
+          if command -v wasm-objdump >/dev/null 2>&1; then
+            if wasm-objdump -x "dist/$WASM_NAME" | grep -Eq '^Import\['; then
+              echo "::error::modul punya import section - EffectCraft akan menolaknya"
+              exit 1
+            fi
+            echo "OK: modul tidak punya import"
+          else
+            echo "wabt tidak tersedia; pemeriksaan dilewati"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: optical-motion-blur-wasm
+          path: |
+            dist/optical_motion_blur.wasm
+            dist/build-info.json
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: attach-to-release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: optical-motion-blur-wasm
+          path: dist
+
+      - name: Upload ke GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Optical Flow Motion Blur $TAG"
+          gh release upload "$TAG" "dist/$WASM_NAME" dist/build-info.json --clobber
